@@ -152,3 +152,26 @@ await test('a past-cycle baseline skips that cycle’s deload week', () => {
   });
   assert.equal(p.targetWeight, 80);
 });
+
+// Program-level: week 12 (deload) uses weeks 9–11 history for every exercise; week 5 has none (new block).
+await test('week 12 deload: every exercise is planned from its week-11 numbers, −10% at the bottom of the range', async () => {
+  const { PROGRAM_WEEKS } = await import('../data/programData');
+  const w11 = PROGRAM_WEEKS.find((w) => w.weekNumber === 11)!;
+  const w12 = PROGRAM_WEEKS.find((w) => w.weekNumber === 12)!;
+  assert.equal(w12.isDeload, true);
+  for (const [day11, day12] of [[w11.workouts.dayA, w12.workouts.dayA], [w11.workouts.dayB, w12.workouts.dayB]] as const) {
+    for (const ex of day12.exercises) {
+      const prev = day11.exercises.find((e) => e.id === ex.id);
+      assert.ok(prev, `${ex.name} has no week-11 counterpart`);
+      const history: CompletedWorkoutSession = {
+        id: 'w11', weekNumber: 11, dayType: day11.dayType, dateCompleted: '2026-12-01T10:00:00Z', durationMinutes: 45,
+        exercises: [{ exerciseId: ex.id, exerciseName: ex.name, sets: [set(50, ex.maxReps, 9)] }],
+      };
+      const p = planExercise({ exercise: ex, weekNumber: 12, isDeload: true, unit: 'kg', workouts: [history], isDeloadWeek: (w) => w === 5 || w === 12 });
+      assert.equal(p.isFirstTime, false, `${ex.name} fell back to first-time weights`);
+      assert.ok(p.sets[0].weight < 50, `${ex.name} was not reduced (${p.sets[0].weight})`);
+      assert.equal(p.sets[0].reps, ex.minReps, `${ex.name} reps not at bottom of range`);
+      assert.match(p.reason, /Deload week/);
+    }
+  }
+});
