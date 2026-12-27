@@ -8,6 +8,7 @@ import type {
   WeeklyExerciseTarget,
   WeightUnit,
 } from '../types/workout';
+import { exerciseKey, profileFor } from './similarExercises';
 
 // RPE-aware double progression (spec §3). Pure: no storage, no program lookups.
 
@@ -71,49 +72,96 @@ export function roundToStep(value: number, step: number): number {
 const isTechniqueSet = (s: LoggedSet) =>
   s.intensityTechniqueApplied !== undefined && s.intensityTechniqueApplied !== 'none';
 
-const sameSubstitution = (a?: string, b?: string) => (a?.trim() || undefined) === (b?.trim() || undefined);
+interface HistorySession {
+  session: CompletedWorkoutSession;
+  pastCycleNumber?: number;
+  isDeload: boolean;
+}
 
 interface LastSession {
   sets: LoggedSet[];
   date: string;
+  weekNumber: number;
   pastCycleNumber?: number;
-  fromDeload?: boolean;
+  fromDeload: boolean;
+  /** Same place in the program (same rep range), not just the same exercise elsewhere. */
+  sameSlot: boolean;
 }
 
+const loggedName = (e: LoggedExercise) => e.chosenSubstitution?.trim() || e.exerciseName;
+
+// 0 kg counts: it is how bodyweight sets are logged.
 function workingSetsOf(ex: LoggedExercise): LoggedSet[] {
-  return ex.sets.filter((s) => !s.isWarmup && s.completed && s.weight > 0);
+  return ex.sets.filter((s) => !s.isWarmup && s.completed && s.weight >= 0 && s.reps > 0);
 }
 
-function findInSessions(
-  sessions: CompletedWorkoutSession[],
-  exerciseId: string,
-  sub: string | undefined,
-  maxWeek: number,
-  isDeloadWeek: (week: number) => boolean
-): LastSession | null {
-  // Prefer the latest normal week; fall back to a deload week only if that is all there is.
-  for (const allowDeload of [false, true]) {
-    for (let w = maxWeek; w >= 1; w--) {
-      if (isDeloadWeek(w) !== allowDeload) continue;
-      for (const s of sessions.filter((x) => x.weekNumber === w)) {
-        const match = s.exercises.find((e) => e.exerciseId === exerciseId && sameSubstitution(e.chosenSubstitution, sub));
-        const sets = match ? workingSetsOf(match) : [];
-        if (sets.length > 0) return { sets, date: s.dateCompleted, fromDeload: allowDeload };
+/**
+ * Everything logged before this week, newest first. All normal weeks come before any deload
+ * week (also across cycles), because a deload's lighter numbers are not a baseline.
+ */
+function historyOf(args: PlanExerciseArgs): HistorySession[] {
+  const isDeloadWeek = args.isDeloadWeek ?? (() => false);
+  const newestFirst = (sessions: CompletedWorkoutSession[], pastCycleNumber?: number): HistorySession[] =>
+    [...sessions]
+      .sort((a, b) => b.weekNumber - a.weekNumber)
+      .map((session) => ({ session, pastCycleNumber, isDeload: isDeloadWeek(session.weekNumber) }));
+  const all = [
+    ...newestFirst(args.workouts.filter((w) => w.weekNumber < args.weekNumber)),
+    ...[...(args.pastCycles ?? [])].reverse().flatMap((c) => newestFirst(c.completedWorkouts, c.cycleNumber)),
+  ];
+  return [...all.filter((h) => !h.isDeload), ...all.filter((h) => h.isDeload)];
+}
+
+/** The latest time this exercise was done, wherever it sat in the program. */
+function findLastSession(history: HistorySession[], exerciseId: string, name: string): LastSession | null {
+  const key = exerciseKey(name);
+  for (let i = 0; i < history.length; ) {
+    // Both workouts of one week are compared together, so the same slot wins over the other day.
+    const { pastCycleNumber, isDeload, session } = history[i];
+    let j = i;
+    const matches: LastSession[] = [];
+    for (; j < history.length; j++) {
+      const h = history[j];
+      if (h.session.weekNumber !== session.weekNumber || h.pastCycleNumber !== pastCycleNumber || h.isDeload !== isDeload) break;
+      for (const e of h.session.exercises) {
+        const sets = exerciseKey(loggedName(e)) === key ? workingSetsOf(e) : [];
+        if (sets.length > 0) {
+          matches.push({
+            sets, date: h.session.dateCompleted, weekNumber: session.weekNumber, pastCycleNumber,
+            fromDeload: isDeload, sameSlot: e.exerciseId === exerciseId,
+          });
+        }
       }
     }
+    if (matches.length > 0) return matches.find((m) => m.sameSlot) ?? matches[0];
+    i = j;
   }
   return null;
 }
 
-function findLastSession(args: PlanExerciseArgs): LastSession | null {
-  const { exercise, weekNumber, chosenSubstitution, workouts, pastCycles } = args;
-  const isDeloadWeek = args.isDeloadWeek ?? (() => false);
-  const current = findInSessions(workouts, exercise.id, chosenSubstitution, weekNumber - 1, isDeloadWeek);
-  if (current) return current;
-  for (let i = (pastCycles?.length ?? 0) - 1; i >= 0; i--) {
-    const cycle = pastCycles![i];
-    const found = findInSessions(cycle.completedWorkouts, exercise.id, chosenSubstitution, 12, isDeloadWeek);
-    if (found) return { ...found, pastCycleNumber: cycle.cycleNumber };
+// Epley with reps in reserve: 8 reps @ RPE 9 is worth 9 reps to failure.
+const strengthFactor = (reps: number, rpe: number) => 1 + (reps + Math.max(0, 10 - rpe)) / 30;
+const est1RM = (s: LoggedSet, fallbackRpe: number) => s.weight * strengthFactor(s.reps, s.rpe > 0 ? s.rpe : fallbackRpe);
+const best1RM = (sets: LoggedSet[], fallbackRpe: number) => Math.max(...sets.map((s) => est1RM(s, fallbackRpe)));
+
+/** Estimated 1RM for an exercise never done before, from the most recent similar exercise. */
+function estimateFromSimilar(history: HistorySession[], name: string, T: number): { oneRm: number; source: string } | null {
+  const target = profileFor(name);
+  if (!target || target.ratio === null) return null;
+  for (const sameGroup of [true, false]) {
+    for (const { session } of history) {
+      let best: { oneRm: number; source: string } | null = null;
+      for (const e of session.exercises) {
+        const from = profileFor(loggedName(e));
+        if (!from || from.ratio === null || from.pattern !== target.pattern) continue;
+        if (sameGroup && from.group !== target.group) continue;
+        const sets = workingSetsOf(e).filter((s) => s.weight > 0);
+        if (sets.length === 0) continue;
+        const oneRm = (best1RM(sets, T) * target.ratio) / from.ratio;
+        if (!best || oneRm > best.oneRm) best = { oneRm, source: loggedName(e).replace(/\s*\((heavy|back ?off)\)$/i, '') };
+      }
+      if (best) return best;
+    }
   }
   return null;
 }
@@ -130,7 +178,7 @@ function nextFor(
 ): SetTarget & { kind: RuleKind } {
   const w = last.weight;
   const rpe = last.rpe > 0 ? last.rpe : T; // missing RPE = on target
-  const reduce = (pct: number) => Math.max(step, Math.min(roundToStep(w * (1 - pct), step), w - step));
+  const reduce = (pct: number) => (w <= 0 ? 0 : Math.max(step, Math.min(roundToStep(w * (1 - pct), step), w - step)));
 
   if (isDeload) return { weight: reduce(0.1), reps: ex.minReps, rpe: T - 2, kind: 'deload' };
   if (last.reps >= ex.maxReps) {
@@ -169,12 +217,17 @@ function reasonFor(kind: RuleKind, last: LoggedSet, next: SetTarget, unit: Weigh
 const topSetOf = (sets: LoggedSet[]) => sets.reduce((a, b) => (b.weight * b.reps > a.weight * a.reps ? b : a));
 
 export function planExercise(args: PlanExerciseArgs): ExercisePlan {
-  const { exercise: ex, unit, isDeload, manualTarget } = args;
+  const { exercise: ex, unit, isDeload } = args;
+  const sub = args.chosenSubstitution?.trim() || undefined;
+  const name = sub ?? ex.name;
+  // Only targets the owner set by hand count, and only for the exercise they were set for.
+  const manualTarget = args.manualTarget?.isCustomOverride && !sub ? args.manualTarget : undefined;
   const T = targetRpeOf(ex);
-  const step = weightStep(ex.name, unit);
+  const step = weightStep(name, unit);
   const count = Math.max(1, ex.workingSetsCount);
   const hasTechnique = ex.lastSetTechnique !== undefined && ex.lastSetTechnique !== 'none';
-  const last = findLastSession(args);
+  const history = historyOf(args);
+  const last = findLastSession(history, ex.id, name);
   const lastTime = last
     ? (() => {
         const top = topSetOf(last.sets);
@@ -189,26 +242,51 @@ export function planExercise(args: PlanExerciseArgs): ExercisePlan {
     lastTime,
     isFirstTime,
   });
+  const deloadOf = (w: number) => (w <= 0 ? 0 : Math.max(step, Math.min(roundToStep(w * 0.9, step), w - step)));
+  /** A plan from one working weight; reduced when this is a deload week. */
+  const fromBase = (base: number, reason: string, isFirstTime: boolean) =>
+    isDeload
+      ? uniform(deloadOf(base), ex.minReps, T - 2, isFirstTime ? `Deload week, ${reason.charAt(0).toLowerCase()}${reason.slice(1)}` : `Deload week — ${deloadOf(base)} ${unit}`, isFirstTime)
+      : uniform(base, ex.minReps, T, reason, isFirstTime);
+  /** The weight for the bottom of this rep range at target RPE. */
+  const weightFor = (oneRm: number) => oneRm / strengthFactor(ex.minReps, T);
 
   if (manualTarget) {
     return uniform(manualTarget.targetWeight, manualTarget.targetRepsMin, manualTarget.targetRpe, 'Your target from Weekly targets', !last);
   }
+
   if (!last) {
+    if (profileFor(name)?.ratio === null) return uniform(0, ex.minReps, isDeload ? T - 2 : T, 'First time — start with bodyweight (0 kg added)', true);
+    const estimate = estimateFromSimilar(history, name, T);
+    if (estimate) {
+      // Rounded down: a first session that is slightly light is better than a missed one.
+      const base = Math.max(step, roundToStep(Math.floor(weightFor(estimate.oneRm) / step + 1e-9) * step, step));
+      return fromBase(base, `First time — estimated from your ${estimate.source}`, true);
+    }
     const base = ex.isHeavyOrBackoff === 'heavy' ? (unit === 'kg' ? 30 : 65) : unit === 'kg' ? 22.5 : 50;
     return uniform(roundToStep(base, step), ex.minReps, T, 'First time — calibrate today with your warm-ups', true);
   }
-  // Undo a deload's ~10% reduction when a deload session is the only reference.
-  const undoDeload = (w: number) => (last.fromDeload ? roundToStep(w / 0.9, step) : w);
-  const deloadOf = (w: number) => Math.max(step, Math.min(roundToStep(w * 0.9, step), w - step));
 
-  if (last.pastCycleNumber !== undefined) {
-    const base = undoDeload(topSetOf(last.sets).weight);
-    if (isDeload) return uniform(deloadOf(base), ex.minReps, T - 2, `Deload week — ${deloadOf(base)} ${unit}`, false);
-    return uniform(base, ex.minReps, T, `Cycle ${last.pastCycleNumber} final weight — ${base} ${unit}`, false);
+  if (last.fromDeload) {
+    // A deload session is all there is. Done as an easy week: undo the 10% cut (always at least
+    // one step, as the cut was). Done harder than a deload: judge the weight by reps and RPE.
+    const top = topSetOf(last.sets);
+    const wasEasy = top.rpe > 0 && top.rpe <= T - 2;
+    const base =
+      top.weight <= 0 ? 0
+      : wasEasy && last.sameSlot ? Math.max(roundToStep(top.weight / 0.9, step), top.weight + step)
+      : roundToStep(weightFor(est1RM(top, T)), step);
+    return fromBase(base, `Back from deload — ${base} ${unit}`, false);
   }
-  if (last.fromDeload && !isDeload) {
-    const base = undoDeload(topSetOf(last.sets).weight);
-    return uniform(base, ex.minReps, T, `Back from deload — ${base} ${unit}`, false);
+  if (!last.sameSlot) {
+    // Same exercise, other rep range: convert instead of progressing rep by rep.
+    const base = roundToStep(weightFor(best1RM(last.sets, T)), step);
+    const when = last.pastCycleNumber !== undefined ? `Cycle ${last.pastCycleNumber} week ${last.weekNumber}` : `week ${last.weekNumber}`;
+    return fromBase(base, `From ${when}, adjusted to ${ex.minReps}–${ex.maxReps} reps — ${base} ${unit}`, false);
+  }
+  if (last.pastCycleNumber !== undefined) {
+    const base = topSetOf(last.sets).weight;
+    return fromBase(base, `Cycle ${last.pastCycleNumber} final weight — ${base} ${unit}`, false);
   }
 
   const straight = last.sets.filter((s) => !isTechniqueSet(s));

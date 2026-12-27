@@ -49,7 +49,7 @@ export function buildExerciseLog(ex: ExerciseDefinition, plan: ExercisePlan, uni
 }
 
 export function applyTargetWeight(log: LoggedExercise, ex: ExerciseDefinition, weight: number, unit: WeightUnit): LoggedExercise {
-  const derived = new Map(warmupSets(ex, weight, unit).map((s) => [s.id, s.weight]));
+  const derived = new Map(warmupSets({ ...ex, name: log.exerciseName || ex.name }, weight, unit).map((s) => [s.id, s.weight]));
   return {
     ...log,
     sets: log.sets.map((s) => {

@@ -7,7 +7,8 @@ import { PROGRAM_WEEKS } from '../../data/programData';
 import { planExercise, weightStep, type ExercisePlan } from '../../utils/nextTargets';
 import { isDeloadWeek } from '../../utils/progression';
 import { applyTargetWeight, buildExerciseLog, nextPendingSet, pickDayType, updateSet } from '../../utils/workoutSession';
-import { backoffWeightFrom, heavyPartnerOf } from '../../utils/backoff';
+import { displayName } from '../../utils/backoff';
+import { followHeavy, isLinkedBackoff, swapExercise, type SessionState, type SwapContext } from '../../utils/swapExercise';
 import { useRestCountdown } from '../../hooks/useRestCountdown';
 import { sounds } from '../../utils/audio';
 import { WarmupPyramidModal } from '../WarmupPyramidModal';
@@ -54,30 +55,6 @@ export const WorkoutScreen: React.FC<WorkoutScreenProps> = ({
   const template = dayType === 'Full Body A' ? weekPlan.workouts.dayA : weekPlan.workouts.dayB;
   const order = useMemo(() => template.exercises.map((e) => e.id), [template]);
   const defs = useMemo(() => Object.fromEntries(template.exercises.map((e) => [e.id, e])), [template]);
-  // heavy exercise id → its back-off exercise id (the back-off weight follows the heavy set)
-  const backoffOf = useMemo(() => {
-    const m: Record<string, string> = {};
-    for (const ex of template.exercises) {
-      const heavy = heavyPartnerOf(ex, template.exercises);
-      if (heavy) m[heavy.id] = ex.id;
-    }
-    return m;
-  }, [template]);
-
-  /** Set the back-off exercise to heavy − 10% unless the back-off set was already logged. */
-  const withBackoff = (
-    l: Record<string, LoggedExercise>,
-    tw: Record<string, number>,
-    heavyId: string,
-    heavyWeight: number
-  ): [Record<string, LoggedExercise>, Record<string, number>] => {
-    const backoffId = backoffOf[heavyId];
-    const log = backoffId ? l[backoffId] : undefined;
-    if (!backoffId || !log || log.sets.some((s) => !s.isWarmup && s.completed)) return [l, tw];
-    const w = backoffWeightFrom(heavyWeight, log.exerciseName || defs[backoffId].name, unit);
-    return [{ ...l, [backoffId]: applyTargetWeight(log, defs[backoffId], w, unit) }, { ...tw, [backoffId]: w }];
-  };
-
   const [logs, setLogs] = useState<Record<string, LoggedExercise>>({});
   const [targetWeights, setTargetWeights] = useState<Record<string, number>>({});
   const [startTime, setStartTime] = useState(Date.now());
@@ -109,6 +86,18 @@ export const WorkoutScreen: React.FC<WorkoutScreenProps> = ({
       manualTarget: profile.weeklyTargets[`${selectedWeek}_${exerciseId}`],
       isDeloadWeek,
     });
+
+  // Back-off sets follow their heavy set (utils/swapExercise).
+  const swapCtx: SwapContext = {
+    exercises: template.exercises,
+    unit,
+    planFor,
+    customTargets: new Set(order.filter((id) => profile.weeklyTargets[`${selectedWeek}_${id}`]?.isCustomOverride)),
+  };
+  const applyState = (s: SessionState) => {
+    setLogs(s.logs);
+    setTargetWeights(s.targetWeights);
+  };
 
   const plans = useMemo(
     () => Object.fromEntries(order.map((id) => [id, planFor(id, logs[id]?.chosenSubstitution)])),
@@ -158,10 +147,9 @@ export const WorkoutScreen: React.FC<WorkoutScreenProps> = ({
       l[ex.id] = buildExerciseLog(ex, p, unit, profile.exerciseNotes?.[ex.id] || '');
       tw[ex.id] = p.targetWeight;
     }
-    let linked: [Record<string, LoggedExercise>, Record<string, number>] = [l, tw];
-    for (const heavyId of Object.keys(backoffOf)) linked = withBackoff(linked[0], linked[1], heavyId, linked[1][heavyId]);
-    setLogs(linked[0]);
-    setTargetWeights(linked[1]);
+    let state: SessionState = { logs: l, targetWeights: tw };
+    for (const id of order) state = followHeavy(state, id, tw[id], swapCtx);
+    applyState(state);
     setStartTime(Date.now());
     setDirty(false);
     setRestored(false);
@@ -196,7 +184,13 @@ export const WorkoutScreen: React.FC<WorkoutScreenProps> = ({
   const patchSelected = (patch: Partial<Pick<LoggedSet, 'weight' | 'reps' | 'rpe'>>) => {
     if (!selected) return;
     if (patch.weight !== undefined) setDirty(true);
-    setLogs((prev) => ({ ...prev, [selected.exerciseId]: updateSet(prev[selected.exerciseId], selected.setId, patch) }));
+    const nextLogs = { ...logs, [selected.exerciseId]: updateSet(logs[selected.exerciseId], selected.setId, patch) };
+    // Correcting a logged heavy set moves its back-off set too.
+    if (patch.weight !== undefined && selectedSet?.completed && !selectedSet.isWarmup) {
+      applyState(followHeavy({ logs: nextLogs, targetWeights }, selected.exerciseId, patch.weight, swapCtx));
+    } else {
+      setLogs(nextLogs);
+    }
   };
 
   const submit = () => {
@@ -205,11 +199,11 @@ export const WorkoutScreen: React.FC<WorkoutScreenProps> = ({
     let nextLogs = logs;
     if (!selectedSet.completed) {
       nextLogs = { ...logs, [selected.exerciseId]: updateSet(logs[selected.exerciseId], selected.setId, { completed: true }) };
-      if (!selectedSet.isWarmup && backoffOf[selected.exerciseId]) {
+      if (!selectedSet.isWarmup) {
         // Heavy set logged: the back-off set follows the weight actually lifted.
-        const [l2, tw2] = withBackoff(nextLogs, targetWeights, selected.exerciseId, selectedSet.weight);
-        nextLogs = l2;
-        setTargetWeights(tw2);
+        const state = followHeavy({ logs: nextLogs, targetWeights }, selected.exerciseId, selectedSet.weight, swapCtx);
+        nextLogs = state.logs;
+        setTargetWeights(state.targetWeights);
       }
       setLogs(nextLogs);
       if (!selectedSet.isWarmup) rest.start(ex.restTimeSeconds || 120, logs[selected.exerciseId]?.exerciseName || ex.name);
@@ -220,29 +214,19 @@ export const WorkoutScreen: React.FC<WorkoutScreenProps> = ({
 
   const setTarget = (exerciseId: string, weight: number) => {
     setDirty(true);
-    let l = { ...logs, [exerciseId]: applyTargetWeight(logs[exerciseId], defs[exerciseId], weight, unit) };
-    let tw = { ...targetWeights, [exerciseId]: weight };
+    const state: SessionState = {
+      logs: { ...logs, [exerciseId]: applyTargetWeight(logs[exerciseId], defs[exerciseId], weight, unit) },
+      targetWeights: { ...targetWeights, [exerciseId]: weight },
+    };
     // Before the heavy set is logged, its back-off follows the heavy target.
-    if (backoffOf[exerciseId] && !logs[exerciseId].sets.some((s) => !s.isWarmup && s.completed)) {
-      [l, tw] = withBackoff(l, tw, exerciseId, weight);
-    }
-    setLogs(l);
-    setTargetWeights(tw);
+    const lifted = logs[exerciseId].sets.some((s) => !s.isWarmup && s.completed);
+    applyState(lifted ? state : followHeavy(state, exerciseId, weight, swapCtx));
   };
 
   const swap = (exerciseId: string, name: string) => {
-    const ex = defs[exerciseId];
-    const sub = name === ex.name ? undefined : name;
-    const log = logs[exerciseId];
-    const anyLogged = log.sets.some((s) => s.completed);
-    // Nothing logged yet: re-plan from this variation's own history.
-    const rebuilt = anyLogged ? log : buildExerciseLog(ex, planFor(exerciseId, sub), unit, log.notes);
-    const nextLog = { ...rebuilt, exerciseName: name, chosenSubstitution: sub };
-    if (!anyLogged) setTargetWeights((prev) => ({ ...prev, [exerciseId]: planFor(exerciseId, sub).targetWeight }));
+    const state = swapExercise({ logs, targetWeights }, exerciseId, name, swapCtx);
     setDirty(true);
-    const nextLogs = { ...logs, [exerciseId]: nextLog };
-    setLogs(nextLogs);
-    if (!anyLogged && selected?.exerciseId === exerciseId) focus(nextLogs);
+    applyState(state);
   };
 
   const saveNote = (exerciseId: string, note: string) => {
@@ -291,7 +275,7 @@ export const WorkoutScreen: React.FC<WorkoutScreenProps> = ({
 
   const panelTitle = (() => {
     if (!selected || !selectedSet) return '';
-    const name = logs[selected.exerciseId]?.exerciseName || defs[selected.exerciseId]?.name;
+    const name = displayName(defs[selected.exerciseId], logs[selected.exerciseId]?.exerciseName);
     if (selectedSet.isWarmup) return `${name} · Warm-up ${selectedSet.setNumber}`;
     const total = logs[selected.exerciseId].sets.filter((s) => !s.isWarmup).length;
     return `${name} · Set ${selectedSet.setNumber} of ${total}`;
@@ -357,7 +341,7 @@ export const WorkoutScreen: React.FC<WorkoutScreenProps> = ({
               plan={
                 readOnly
                   ? undefined
-                  : ex.isHeavyOrBackoff === 'backoff' && Object.values(backoffOf).includes(ex.id)
+                  : isLinkedBackoff({ logs, targetWeights }, ex.id, swapCtx)
                     ? { ...plans[ex.id], reason: `Heavy set − 10% → ${targetWeights[ex.id] ?? 0} ${unit}` }
                     : plans[ex.id]
               }
@@ -418,7 +402,7 @@ export const WorkoutScreen: React.FC<WorkoutScreenProps> = ({
         <WarmupPyramidModal
           isOpen
           onClose={() => setWarmupCalcFor(null)}
-          exerciseName={defs[warmupCalcFor].name}
+          exerciseName={logs[warmupCalcFor]?.exerciseName || defs[warmupCalcFor].name}
           workingWeight={targetWeights[warmupCalcFor] ?? 0}
           warmupSetsCount={defs[warmupCalcFor].warmupSetsCount}
           unit={unit}

@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { useBackHandler } from '../../hooks/useBackHandler';
 import { Calculator, X } from 'lucide-react';
+import { displayName } from '../../utils/backoff';
 import type { ExerciseDefinition, LoggedExercise } from '../../types/workout';
 
 interface ExerciseMenuProps {
@@ -27,7 +28,7 @@ export const ExerciseMenu: React.FC<ExerciseMenuProps> = ({ exercise, log, readO
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between">
-          <h3 className="font-bold text-white">{log.exerciseName || exercise.name}</h3>
+          <h3 className="font-bold text-white">{displayName(exercise, log.exerciseName)}</h3>
           <button type="button" aria-label="Close" onClick={onClose} className="p-1.5 rounded-lg text-zinc-400 active:bg-zinc-800">
             <X className="w-5 h-5" />
           </button>

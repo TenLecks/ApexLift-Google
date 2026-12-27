@@ -109,7 +109,14 @@ export function updateStreakAndBadges(profile: UserFitnessProfile): {
   // 2. Rewrite the streak calc to be truly consecutive:
   // Iterate weeks 1..(currentWeek-1)... streak = number of consecutive fully-completed weeks ending at the most recent fully-completed week before the current week, resetting to 0 on any incomplete or skipped past week.
   // (A skipped week resets the streak and does not count toward the streak.)
+  // It carries over from earlier cycles, so starting a new cycle does not reset it.
   let currentStreak = 0;
+  for (const cycle of updated.pastCycles ?? []) {
+    for (let w = 1; w <= 12; w++) {
+      const days = new Set((cycle.completedWorkouts ?? []).filter((x) => x.weekNumber === w).map((x) => x.dayType));
+      currentStreak = days.has('Full Body A') && days.has('Full Body B') ? currentStreak + 1 : 0;
+    }
+  }
   const isWeek12FullyComplete =
     (weekMap.get(12)?.has('Full Body A') && weekMap.get(12)?.has('Full Body B')) ||
     Boolean(updated.skippedWeeks?.includes(12));
@@ -204,7 +211,8 @@ export function updateStreakAndBadges(profile: UserFitnessProfile): {
   const checkUnlock = (badgeId: string, condition: boolean, progressPct: number) => {
     const badge = updated.badges[badgeId];
     if (!badge) return;
-    badge.progress = Math.min(100, Math.round(progressPct));
+    // An earned badge stays at 100% (a new cycle starts counting from zero again).
+    badge.progress = badge.unlockedAt ? 100 : Math.min(100, Math.round(progressPct));
     if (condition && !badge.unlockedAt) {
       badge.unlockedAt = new Date().toISOString();
       badge.progress = 100;
@@ -252,6 +260,35 @@ export function updateStreakAndBadges(profile: UserFitnessProfile): {
 
   saveUserProfile(updated);
   return { profile: updated, newlyUnlockedBadges: newlyUnlocked };
+}
+
+/** Archive the finished 12 weeks and start again at week 1. */
+export function startNewCycle(profile: UserFitnessProfile): UserFitnessProfile {
+  const cycleNumber = profile.currentCycle || 1;
+  const times = [
+    ...profile.completedWorkouts.map((w) => new Date(w.dateCompleted).getTime()),
+    ...profile.bonusSessions.map((b) => new Date(b.date).getTime()),
+  ].filter((t) => !isNaN(t));
+  return updateStreakAndBadges({
+    ...profile,
+    currentCycle: cycleNumber + 1,
+    pastCycles: [
+      ...(profile.pastCycles || []),
+      {
+        cycleNumber,
+        startDate: new Date(times.length > 0 ? Math.min(...times) : Date.now()).toISOString(),
+        endDate: new Date().toISOString(),
+        completedWorkouts: profile.completedWorkouts,
+        bonusSessions: profile.bonusSessions,
+      },
+    ],
+    currentWeek: 1,
+    completedWorkouts: [],
+    bonusSessions: [],
+    weeklyTargets: {},
+    activeWorkoutDraft: null,
+    skippedWeeks: [],
+  }).profile;
 }
 
 // Seed Demo Data for effortless exploration

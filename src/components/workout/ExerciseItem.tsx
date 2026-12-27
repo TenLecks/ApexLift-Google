@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Check, ChevronRight, Minus, MoreVertical, Plus, StickyNote } from 'lucide-react';
 import type { ExerciseDefinition, LoggedExercise, WeightUnit } from '../../types/workout';
 import type { ExercisePlan } from '../../utils/nextTargets';
+import { displayName } from '../../utils/backoff';
 import { topSet } from '../../utils/workoutSession';
 
 interface ExerciseItemProps {
@@ -45,7 +46,7 @@ export const ExerciseItem: React.FC<ExerciseItemProps> = ({
   const doneWorking = working.filter((s) => s.completed).length;
   const isDone = working.length > 0 && doneWorking === working.length;
   const top = topSet(log);
-  const name = log.exerciseName || exercise.name;
+  const name = displayName(exercise, log.exerciseName);
   const [targetText, setTargetText] = useState<string | null>(null);
 
   if (!expanded) {

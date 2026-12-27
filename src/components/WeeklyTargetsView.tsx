@@ -1,11 +1,12 @@
 import React, { useState, useEffect } from 'react';
 import {
+  ExerciseDefinition,
   UserFitnessProfile,
   WeeklyExerciseTarget,
-  WeightUnit,
 } from '../types/workout';
 import { PROGRAM_WEEKS } from '../data/programData';
 import { generateSmartTarget, formatWeight } from '../utils/progression';
+import { backoffWeightFrom, heavyPartnerOf } from '../utils/backoff';
 import {
   Sliders,
   Sparkles,
@@ -36,20 +37,28 @@ export const WeeklyTargetsView: React.FC<WeeklyTargetsViewProps> = ({
     ...currentWeekPlan.workouts.dayB.exercises,
   ];
 
+  // Same numbers as the workout screen: all cycles count, and a back-off follows its heavy set.
+  const smartFor = (ex: ExerciseDefinition) => {
+    const smart = (e: ExerciseDefinition) =>
+      generateSmartTarget(e, selectedWeek, profile.completedWorkouts, profile.weightUnit, undefined, profile.pastCycles);
+    const own = smart(ex);
+    const heavy = heavyPartnerOf(ex, allExercises);
+    if (!heavy) return own;
+    const custom = profile.weeklyTargets[`${selectedWeek}_${heavy.id}`];
+    const heavyWeight = custom?.isCustomOverride ? custom.targetWeight : smart(heavy).suggestedWeight;
+    const suggestedWeight = backoffWeightFrom(heavyWeight, ex.name, profile.weightUnit);
+    return { ...own, suggestedWeight, reason: `Heavy set − 10% → ${suggestedWeight} ${profile.weightUnit}` };
+  };
+
   // Local state for targets
   const [localTargets, setLocalTargets] = useState<Record<string, WeeklyExerciseTarget>>(() => {
     const map: Record<string, WeeklyExerciseTarget> = {};
     allExercises.forEach((ex) => {
       const key = `${selectedWeek}_${ex.id}`;
-      if (profile.weeklyTargets[key]) {
+      if (profile.weeklyTargets[key]?.isCustomOverride) {
         map[ex.id] = { ...profile.weeklyTargets[key] };
       } else {
-        const smart = generateSmartTarget(
-          ex,
-          selectedWeek,
-          profile.completedWorkouts,
-          profile.weightUnit
-        );
+        const smart = smartFor(ex);
         map[ex.id] = {
           exerciseId: ex.id,
           weekNumber: selectedWeek,
@@ -70,15 +79,10 @@ export const WeeklyTargetsView: React.FC<WeeklyTargetsViewProps> = ({
     const map: Record<string, WeeklyExerciseTarget> = {};
     allExercises.forEach((ex) => {
       const key = `${selectedWeek}_${ex.id}`;
-      if (profile.weeklyTargets[key]) {
+      if (profile.weeklyTargets[key]?.isCustomOverride) {
         map[ex.id] = { ...profile.weeklyTargets[key] };
       } else {
-        const smart = generateSmartTarget(
-          ex,
-          selectedWeek,
-          profile.completedWorkouts,
-          profile.weightUnit
-        );
+        const smart = smartFor(ex);
         map[ex.id] = {
           exerciseId: ex.id,
           weekNumber: selectedWeek,
@@ -109,12 +113,7 @@ export const WeeklyTargetsView: React.FC<WeeklyTargetsViewProps> = ({
   const handleAutoCalculateAll = () => {
     const updated: Record<string, WeeklyExerciseTarget> = {};
     allExercises.forEach((ex) => {
-      const smart = generateSmartTarget(
-        ex,
-        selectedWeek,
-        profile.completedWorkouts,
-        profile.weightUnit
-      );
+      const smart = smartFor(ex);
       updated[ex.id] = {
         exerciseId: ex.id,
         weekNumber: selectedWeek,
@@ -133,7 +132,9 @@ export const WeeklyTargetsView: React.FC<WeeklyTargetsViewProps> = ({
     const fullMap: Record<string, WeeklyExerciseTarget> = { ...profile.weeklyTargets };
     Object.values(localTargets).forEach((t) => {
       const key = `${selectedWeek}_${t.exerciseId}`;
-      fullMap[key] = t;
+      // Only hand-set targets are stored; saving a suggestion would freeze it.
+      if (t.isCustomOverride) fullMap[key] = t;
+      else delete fullMap[key];
     });
     onSaveTargets(fullMap);
     setSavedSuccess(true);
@@ -211,12 +212,7 @@ export const WeeklyTargetsView: React.FC<WeeklyTargetsViewProps> = ({
               isCustomOverride: false,
             };
 
-            const smart = generateSmartTarget(
-              ex,
-              selectedWeek,
-              profile.completedWorkouts,
-              profile.weightUnit
-            );
+            const smart = smartFor(ex);
 
             return (
               <div
@@ -247,7 +243,7 @@ export const WeeklyTargetsView: React.FC<WeeklyTargetsViewProps> = ({
                     <input
                       type="number"
                       step="0.5"
-                      value={target.targetWeight || ''}
+                      value={target.targetWeight}
                       onChange={(e) =>
                         handleUpdate(ex.id, {
                           targetWeight: parseFloat(e.target.value) || 0,
@@ -334,12 +330,7 @@ export const WeeklyTargetsView: React.FC<WeeklyTargetsViewProps> = ({
               isCustomOverride: false,
             };
 
-            const smart = generateSmartTarget(
-              ex,
-              selectedWeek,
-              profile.completedWorkouts,
-              profile.weightUnit
-            );
+            const smart = smartFor(ex);
 
             return (
               <div
@@ -370,7 +361,7 @@ export const WeeklyTargetsView: React.FC<WeeklyTargetsViewProps> = ({
                     <input
                       type="number"
                       step="0.5"
-                      value={target.targetWeight || ''}
+                      value={target.targetWeight}
                       onChange={(e) =>
                         handleUpdate(ex.id, {
                           targetWeight: parseFloat(e.target.value) || 0,

@@ -5,13 +5,13 @@ import {
   BonusSessionLog,
   WeeklyExerciseTarget,
   Badge,
-  PastCycle,
 } from './types/workout';
 import {
   normalizeProfile,
   loadUserProfile,
   saveUserProfile,
   updateStreakAndBadges,
+  startNewCycle,
   seedSampleDemoData,
   getDefaultProfile,
 } from './utils/storage';
@@ -252,41 +252,10 @@ export default function App() {
       return;
     }
 
-    const allDates = [
-      ...profile.completedWorkouts.map((w) => new Date(w.dateCompleted).getTime()),
-      ...profile.bonusSessions.map((b) => new Date(b.date).getTime()),
-    ].filter((t) => !isNaN(t));
-
-    const startDate =
-      allDates.length > 0 ? new Date(Math.min(...allDates)).toISOString() : new Date().toISOString();
-    const endDate = new Date().toISOString();
-
-    const newPastCycle: PastCycle = {
-      cycleNumber: currentCycleNum,
-      startDate,
-      endDate,
-      completedWorkouts: profile.completedWorkouts,
-      bonusSessions: profile.bonusSessions,
-    };
-
-    const updatedPastCycles = [...(profile.pastCycles || []), newPastCycle];
-
-    const resetProfile: UserFitnessProfile = {
-      ...profile,
-      currentCycle: currentCycleNum + 1,
-      pastCycles: updatedPastCycles,
-      currentWeek: 1,
-      completedWorkouts: [],
-      bonusSessions: [],
-      weeklyTargets: {},
-      activeWorkoutDraft: null,
-      skippedWeeks: [],
-    };
-
-    const { profile: evaluated } = updateStreakAndBadges(resetProfile);
-    setProfile(evaluated);
+    const started = startNewCycle(profile);
+    setProfile(started);
     setSelectedWeek(1);
-    saveUserProfile(evaluated);
+    void autoBackup(started);
   };
 
   const handleOpenBonusFromRoadmap = (week: number) => {
